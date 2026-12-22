@@ -258,7 +258,10 @@ begin
     end as email,
     w.id as wallet_id,
     coalesce(w.balance, 0::numeric(12, 2)) as balance,
-    coalesce(w.pending_change_amount, 0::numeric(12, 2)) as pending_change_amount,
+    case
+      when v_caller_role = 'admin' then coalesce(w.pending_change_amount, 0::numeric(12, 2))
+      else null::numeric(12, 2)
+    end as pending_change_amount,
     coalesce(w.total_received, 0::numeric(12, 2)) as total_received,
     coalesce(w.currency, 'INR'::text) as currency
   from public.profiles p
@@ -607,8 +610,7 @@ begin
   end if;
 
   if round(p_expected_amount, 2) <> v_tx.amount then
-    raise exception 'Verified amount (%) does not match pending transaction amount (%)',
-      round(p_expected_amount, 2), v_tx.amount
+    raise exception 'Verified amount does not match the pending transaction amount. Please recount and try again.'
       using errcode = '22023';
   end if;
 
@@ -776,7 +778,11 @@ $$;
 
 -- 9. RPC: Shared pending queue & transaction history for staff / admin
 --    - Staff receives MASKED student emails; admin receives FULL emails.
---    - Exposes created_by_self boolean instead of raw staff UUIDs.
+--    - Server-side blind verification: returns amount = NULL and amount_hidden = true
+--      when a staff member views another staff member's pending change_credit credit.
+--    - Exposes created_by_self boolean (coalesced to false) instead of raw staff UUIDs.
+drop function if exists public.staff_list_wallet_transactions(text, integer);
+
 create or replace function public.staff_list_wallet_transactions(
   p_status text default null,
   p_limit integer default 50
@@ -792,6 +798,7 @@ returns table (
   direction text,
   status text,
   amount numeric(12, 2),
+  amount_hidden boolean,
   payment_mode text,
   description text,
   reference_code text,
@@ -835,11 +842,26 @@ begin
       else public.mask_email(su.email::text)
     end as student_email,
     coalesce(cp.full_name, 'Canteen Staff') as staff_name,
-    (t.created_by = v_caller_id) as created_by_self,
+    coalesce(t.created_by = v_caller_id, false) as created_by_self,
     t.entry_type,
     t.direction,
     t.status,
-    t.amount,
+    case
+      when v_caller_role = 'staff'
+        and t.status = 'pending'
+        and t.entry_type = 'change_credit'
+        and t.direction = 'credit'
+        and coalesce(t.created_by <> v_caller_id, true)
+      then null::numeric(12, 2)
+      else t.amount
+    end as amount,
+    (
+      v_caller_role = 'staff'
+      and t.status = 'pending'
+      and t.entry_type = 'change_credit'
+      and t.direction = 'credit'
+      and coalesce(t.created_by <> v_caller_id, true)
+    ) as amount_hidden,
     t.payment_mode,
     t.description,
     t.reference_code,

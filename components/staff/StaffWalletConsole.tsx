@@ -152,13 +152,17 @@ export function StaffWalletConsole({
         email: string;
         wallet_id: string | null;
         balance: string | number;
-        pending_change_amount: string | number;
+        pending_change_amount: string | number | null;
         total_received: string | number;
         currency: string;
       }) => ({
         ...row,
         balance: toNumericAmount(row.balance),
-        pending_change_amount: toNumericAmount(row.pending_change_amount),
+        pending_change_amount:
+          row.pending_change_amount === null ||
+          row.pending_change_amount === undefined
+            ? null
+            : toNumericAmount(row.pending_change_amount),
         total_received: toNumericAmount(row.total_received),
       })
     );
@@ -201,17 +205,25 @@ export function StaffWalletConsole({
           entry_type: StaffWalletTransactionItem["entry_type"];
           direction: StaffWalletTransactionItem["direction"];
           status: WalletTransactionStatus;
-          amount: string | number;
+          amount: string | number | null;
+          amount_hidden: boolean;
           payment_mode: WalletPaymentMode | null;
           description: string;
           reference_code: string | null;
           created_at: string;
           updated_at: string;
-        }) => ({
-          ...row,
-          created_by_self: Boolean(row.created_by_self),
-          amount: toNumericAmount(row.amount),
-        })
+        }) => {
+          const hidden = Boolean(row.amount_hidden);
+          return {
+            ...row,
+            created_by_self: Boolean(row.created_by_self),
+            amount_hidden: hidden,
+            amount:
+              hidden || row.amount === null || row.amount === undefined
+                ? null
+                : toNumericAmount(row.amount),
+          };
+        }
       );
 
       setTransactions(normalized);
@@ -390,11 +402,14 @@ export function StaffWalletConsole({
     setBanner(null);
     try {
       const supabase = createClient();
-      const { error } = await supabase.rpc("staff_approve_pending_change", {
-        p_transaction_id: tx.transaction_id,
-        p_expected_amount: Number(verifiedAmount.toFixed(2)),
-        p_note: actionNote.trim() || null,
-      });
+      const { data: approveData, error } = await supabase.rpc(
+        "staff_approve_pending_change",
+        {
+          p_transaction_id: tx.transaction_id,
+          p_expected_amount: Number(verifiedAmount.toFixed(2)),
+          p_note: actionNote.trim() || null,
+        }
+      );
 
       if (error) {
         setBanner({
@@ -407,11 +422,17 @@ export function StaffWalletConsole({
         return;
       }
 
+      const approvedRow = Array.isArray(approveData) ? approveData[0] : null;
+      const creditedAmount =
+        approvedRow && approvedRow.amount !== undefined
+          ? toNumericAmount(approvedRow.amount)
+          : verifiedAmount;
+
       closeActionPanel();
       await Promise.all([refreshStudents(searchQuery), refreshTransactions()]);
       setBanner({
         kind: "success",
-        message: `Approved and credited ${formatINR(tx.amount)} to ${tx.student_name}'s wallet.`,
+        message: `Approved and credited ${formatINR(creditedAmount)} to ${tx.student_name}'s wallet.`,
       });
     } catch (err) {
       setBanner({
@@ -594,9 +615,11 @@ export function StaffWalletConsole({
                         {formatINR(student.balance)}
                       </p>
                       <p className="text-[11px] text-amber-700 tabular-nums">
-                        {student.pending_change_amount > 0
-                          ? `${formatINR(student.pending_change_amount)} pending`
-                          : "No pending"}
+                        {student.pending_change_amount === null
+                          ? "Pending hidden"
+                          : student.pending_change_amount > 0
+                            ? `${formatINR(student.pending_change_amount)} pending`
+                            : "No pending"}
                       </p>
                     </div>
                   </button>
@@ -646,7 +669,9 @@ export function StaffWalletConsole({
               <p className="text-[11px] font-medium text-amber-800">Pending</p>
               <p className="mt-1 font-mono text-sm font-semibold text-amber-900 tabular-nums sm:text-base">
                 {selectedStudent
-                  ? formatINR(selectedStudent.pending_change_amount)
+                  ? selectedStudent.pending_change_amount === null
+                    ? "Hidden"
+                    : formatINR(selectedStudent.pending_change_amount)
                   : "—"}
               </p>
             </div>
@@ -894,9 +919,8 @@ export function StaffWalletConsole({
                   tx.direction === "credit") ||
                 (callerRole === "admin" &&
                   (tx.status === "pending" || tx.status === "credited"));
-              // Independent blind verification: hide amount from approving staff until verified.
-              // Admin always sees the amount; creator still sees their own entry to spot typos.
-              const shouldMaskAmount = callerRole === "staff" && canApprove;
+              // Server-side blind verification drives masking (amount_hidden / null amount).
+              const shouldMaskAmount = tx.amount_hidden || tx.amount === null;
 
               return (
                 <li key={tx.transaction_id} className="px-5 py-4 sm:px-6">
@@ -930,7 +954,7 @@ export function StaffWalletConsole({
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2.5 md:justify-end">
-                      {shouldMaskAmount ? (
+                      {shouldMaskAmount || tx.amount === null ? (
                         <span className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 whitespace-nowrap">
                           Hidden until verified
                         </span>
@@ -1024,7 +1048,9 @@ export function StaffWalletConsole({
                       <p className="text-xs font-semibold text-red-800">
                         Reason required to{" "}
                         {tx.status === "pending" ? "reject" : "refund"} this{" "}
-                        {shouldMaskAmount ? "pending" : formatINR(tx.amount)}{" "}
+                        {shouldMaskAmount || tx.amount === null
+                          ? "pending"
+                          : formatINR(tx.amount)}{" "}
                         transaction
                       </p>
                       <div className="mt-3 flex flex-col gap-2 sm:flex-row">

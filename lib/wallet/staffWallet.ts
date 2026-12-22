@@ -25,7 +25,7 @@ export interface StaffStudentWalletItem {
   email: string;
   wallet_id: string | null;
   balance: number;
-  pending_change_amount: number;
+  pending_change_amount: number | null;
   total_received: number;
   currency: string;
 }
@@ -40,7 +40,8 @@ export interface StaffWalletTransactionItem {
   entry_type: WalletEntryType;
   direction: WalletTransactionDirection;
   status: WalletTransactionStatus;
-  amount: number;
+  amount: number | null;
+  amount_hidden: boolean;
   payment_mode: WalletPaymentMode | null;
   description: string;
   reference_code: string | null;
@@ -54,7 +55,7 @@ interface RawStaffStudentRow {
   email: string;
   wallet_id: string | null;
   balance: string | number;
-  pending_change_amount: string | number;
+  pending_change_amount: string | number | null;
   total_received: string | number;
   currency: string;
 }
@@ -69,7 +70,8 @@ interface RawStaffTxRow {
   entry_type: WalletEntryType;
   direction: WalletTransactionDirection;
   status: WalletTransactionStatus;
-  amount: string | number;
+  amount: string | number | null;
+  amount_hidden: boolean;
   payment_mode: WalletPaymentMode | null;
   description: string;
   reference_code: string | null;
@@ -102,7 +104,11 @@ export function normalizeStaffStudent(
   return {
     ...row,
     balance: toNumericAmount(row.balance),
-    pending_change_amount: toNumericAmount(row.pending_change_amount),
+    pending_change_amount:
+      row.pending_change_amount === null ||
+      row.pending_change_amount === undefined
+        ? null
+        : toNumericAmount(row.pending_change_amount),
     total_received: toNumericAmount(row.total_received),
   };
 }
@@ -110,10 +116,15 @@ export function normalizeStaffStudent(
 export function normalizeStaffTransaction(
   row: RawStaffTxRow
 ): StaffWalletTransactionItem {
+  const hidden = Boolean(row.amount_hidden);
   return {
     ...row,
     created_by_self: Boolean(row.created_by_self),
-    amount: toNumericAmount(row.amount),
+    amount_hidden: hidden,
+    amount:
+      hidden || row.amount === null || row.amount === undefined
+        ? null
+        : toNumericAmount(row.amount),
   };
 }
 
