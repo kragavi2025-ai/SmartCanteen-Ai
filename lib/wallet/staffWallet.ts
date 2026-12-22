@@ -36,6 +36,7 @@ export interface StaffWalletTransactionItem {
   student_name: string;
   student_email: string;
   staff_name: string;
+  created_by_self: boolean;
   entry_type: WalletEntryType;
   direction: WalletTransactionDirection;
   status: WalletTransactionStatus;
@@ -64,6 +65,7 @@ interface RawStaffTxRow {
   student_name: string;
   student_email: string;
   staff_name: string;
+  created_by_self: boolean;
   entry_type: WalletEntryType;
   direction: WalletTransactionDirection;
   status: WalletTransactionStatus;
@@ -110,6 +112,7 @@ export function normalizeStaffTransaction(
 ): StaffWalletTransactionItem {
   return {
     ...row,
+    created_by_self: Boolean(row.created_by_self),
     amount: toNumericAmount(row.amount),
   };
 }
@@ -176,14 +179,23 @@ export async function loadStaffWalletConsoleData(): Promise<StaffWalletLoadResul
     role: profile.role,
   };
 
+  // Staff must supply >= 2 characters to search students; only admin browses with empty query.
   const [studentsRes, transactionsRes] = await Promise.all([
-    supabase
-      .rpc("staff_search_students", { p_query: "" })
-      .returns<RawStaffStudentRow[]>(),
-    supabase
-      .rpc("staff_list_wallet_transactions", { p_status: null, p_limit: 50 })
-      .returns<RawStaffTxRow[]>(),
+    staff.role === "admin"
+      ? supabase.rpc("staff_search_students", { p_query: "" })
+      : Promise.resolve({ data: [], error: null }),
+    supabase.rpc("staff_list_wallet_transactions", {
+      p_status: null,
+      p_limit: 50,
+    }),
   ]);
+
+  const rawStudents = (
+    Array.isArray(studentsRes.data) ? studentsRes.data : []
+  ) as RawStaffStudentRow[];
+  const rawTransactions = (
+    Array.isArray(transactionsRes.data) ? transactionsRes.data : []
+  ) as RawStaffTxRow[];
 
   if (studentsRes.error || transactionsRes.error) {
     const missingRpc =
@@ -201,10 +213,8 @@ export async function loadStaffWalletConsoleData(): Promise<StaffWalletLoadResul
       status: "ok",
       data: {
         staff,
-        students: (studentsRes.data ?? []).map(normalizeStaffStudent),
-        transactions: (transactionsRes.data ?? []).map(
-          normalizeStaffTransaction
-        ),
+        students: rawStudents.map(normalizeStaffStudent),
+        transactions: rawTransactions.map(normalizeStaffTransaction),
         migrationPending: missingRpc,
         errorMessage: missingRpc
           ? "Staff wallet database functions are not applied yet. Please approve and apply supabase/migrations/20261222113000_create_staff_wallet_rpcs.sql to enable live wallet operations."
@@ -217,8 +227,8 @@ export async function loadStaffWalletConsoleData(): Promise<StaffWalletLoadResul
     status: "ok",
     data: {
       staff,
-      students: (studentsRes.data ?? []).map(normalizeStaffStudent),
-      transactions: (transactionsRes.data ?? []).map(normalizeStaffTransaction),
+      students: rawStudents.map(normalizeStaffStudent),
+      transactions: rawTransactions.map(normalizeStaffTransaction),
       migrationPending: false,
       errorMessage: null,
     },

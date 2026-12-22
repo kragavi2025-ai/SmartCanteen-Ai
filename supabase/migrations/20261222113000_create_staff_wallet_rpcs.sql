@@ -3,31 +3,71 @@
 -- Project:   SmartCanteen AI (Supabase Postgres 17, schema: public)
 -- Status:    LOCAL FILE ONLY — DO NOT APPLY WITHOUT EXPLICIT APPROVAL
 -- ============================================================================
--- Extends the existing wallet ledger (public.wallets, public.wallet_transactions,
--- public.wallet_audit_logs) with secure, role-verified server-side RPCs for:
+-- Security-hardened server-side RPCs for Staff Wallet Management:
 --   1. staff_search_students
 --   2. staff_create_pending_change
 --   3. staff_approve_pending_change
 --   4. staff_reject_pending_change
 --   5. staff_list_wallet_transactions
 --
+-- Hardening applied:
+--   - Rejects NaN, Infinity, and -Infinity on all numeric amount inputs.
+--   - Idempotency key scoped to (created_by, idempotency_key) with
+--     unique_violation replay handling for concurrent requests.
+--   - Consistent lock ordering: public.wallets BEFORE public.wallet_transactions.
+--   - Separation of duties: staff cannot approve their own pending change.
+--   - staff_reject_pending_change allows staff ONLY pending change_credit credits;
+--     credited refunds and other entry types are admin-only with balance check.
+--   - Staff student search requires >= 2 characters; student emails masked for staff.
+--   - Shared pending queue preserved safely; created_by_self avoids exposing staff UUIDs.
+--
 -- Does NOT recreate existing tables or modify/delete existing student data.
 -- Existing RLS policies remain unchanged (zero direct client writes).
 -- ============================================================================
 
--- 1. Add nullable idempotency_key to prevent duplicate pending change creation
+-- 1. Nullable idempotency_key scoped per (created_by, idempotency_key)
 alter table public.wallet_transactions
   add column if not exists idempotency_key text;
 
-create unique index if not exists idx_wallet_transactions_idempotency_key
-  on public.wallet_transactions (idempotency_key)
-  where idempotency_key is not null;
+drop index if exists public.idx_wallet_transactions_idempotency_key;
 
--- Optional composite covering index for wallet_transactions_wallet_student_fkey
+create unique index if not exists idx_wallet_transactions_creator_idempotency
+  on public.wallet_transactions (created_by, idempotency_key)
+  where idempotency_key is not null and created_by is not null;
+
+-- Covering index for composite FK wallet_transactions_wallet_student_fkey
 create index if not exists idx_wallet_transactions_wallet_student
   on public.wallet_transactions (wallet_id, student_id);
 
--- 2. Keep idempotency_key immutable inside existing integrity trigger
+-- 2. Private email masking helper for non-admin staff views
+create or replace function public.mask_email(p_email text)
+returns text
+language plpgsql
+immutable
+set search_path = ''
+as $$
+declare
+  v_at integer;
+  v_local text;
+  v_domain text;
+begin
+  if p_email is null or position('@' in p_email) = 0 then
+    return '***';
+  end if;
+
+  v_at := position('@' in p_email);
+  v_local := left(p_email, v_at - 1);
+  v_domain := substring(p_email from v_at + 1);
+
+  if char_length(v_local) <= 1 then
+    return '*@' || v_domain;
+  end if;
+
+  return left(v_local, 1) || '***@' || v_domain;
+end;
+$$;
+
+-- 3. Keep idempotency_key immutable inside existing integrity trigger
 create or replace function public.enforce_wallet_transaction_integrity()
 returns trigger
 language plpgsql
@@ -56,7 +96,7 @@ begin
     raise exception 'Only the status field may be updated on wallet_transactions';
   end if;
 
-  -- Preserves existing status lifecycle:
+  -- Existing status lifecycle preserved:
   --   pending  -> credited | refunded
   --   credited -> refunded
   --   refunded -> (terminal)
@@ -75,8 +115,8 @@ begin
 end;
 $$;
 
--- 3. Record custom transaction-local audit reason inside existing sync trigger
---    Balance, pending_change_amount, and total_received formulas are unchanged:
+-- 4. Record custom transaction-local audit reason inside existing sync trigger
+--    Balance, pending_change_amount, and total_received formulas remain unchanged:
 --      balance               = SUM(credit & credited) - SUM(debit & credited)
 --      pending_change_amount = SUM(change_credit & credit & pending)
 --      total_received        = SUM(change_credit & credit & credited)
@@ -160,7 +200,9 @@ begin
 end;
 $$;
 
--- 4. RPC: Search students by name or email (staff / admin only)
+-- 5. RPC: Search students by name or email
+--    - Staff MUST supply at least 2 characters and receive MASKED emails.
+--    - Admin may browse with an empty query and receive FULL emails.
 create or replace function public.staff_search_students(
   p_query text default ''
 )
@@ -181,6 +223,7 @@ as $$
 declare
   v_caller_id uuid := (select auth.uid());
   v_caller_role text;
+  v_raw_query text;
   v_pattern text;
 begin
   if v_caller_id is null then
@@ -196,14 +239,23 @@ begin
       using errcode = '42501';
   end if;
 
-  v_pattern := trim(coalesce(p_query, ''));
-  v_pattern := replace(replace(replace(v_pattern, '\', '\\'), '%', '\%'), '_', '\_');
+  v_raw_query := trim(coalesce(p_query, ''));
+
+  if v_caller_role = 'staff' and char_length(v_raw_query) < 2 then
+    raise exception 'Please enter at least 2 characters of the student name or email to search'
+      using errcode = '22023';
+  end if;
+
+  v_pattern := replace(replace(replace(v_raw_query, '\', '\\'), '%', '\%'), '_', '\_');
 
   return query
   select
     p.id as student_id,
     p.full_name,
-    u.email::text,
+    case
+      when v_caller_role = 'admin' then u.email::text
+      else public.mask_email(u.email::text)
+    end as email,
     w.id as wallet_id,
     coalesce(w.balance, 0::numeric(12, 2)) as balance,
     coalesce(w.pending_change_amount, 0::numeric(12, 2)) as pending_change_amount,
@@ -223,7 +275,10 @@ begin
 end;
 $$;
 
--- 5. RPC: Create pending change credit (staff / admin only, idempotent)
+-- 6. RPC: Create pending change credit (staff / admin only)
+--    - Rejects NaN, Infinity, -Infinity.
+--    - Locks target wallet row FOR UPDATE.
+--    - Race-safe idempotency scoped to (created_by, idempotency_key) via unique_violation handler.
 create or replace function public.staff_create_pending_change(
   p_student_id uuid,
   p_amount numeric,
@@ -288,8 +343,14 @@ begin
       using errcode = '22023';
   end if;
 
-  if p_amount is null or p_amount <= 0 or p_amount > 50000 or round(p_amount, 2) <> p_amount then
-    raise exception 'Amount must be between 0.01 and 50000.00 with at most 2 decimal places'
+  -- Explicitly reject NULL, NaN, Infinity, -Infinity, out-of-range, and >2 decimals
+  if p_amount is null
+    or p_amount in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
+    or p_amount <= 0
+    or p_amount > 50000
+    or round(p_amount, 2) <> p_amount
+  then
+    raise exception 'Amount must be a finite value between 0.01 and 50000.00 with at most 2 decimal places'
       using errcode = '22023';
   end if;
 
@@ -312,17 +373,21 @@ begin
       using errcode = '22023';
   end if;
 
-  -- Replay protection for accidental double-click or network retries
+  -- Fast-path replay lookup scoped to (created_by, idempotency_key)
   if v_idem is not null then
     select * into v_existing
     from public.wallet_transactions t
-    where t.idempotency_key = v_idem;
+    where t.created_by = v_caller_id
+      and t.idempotency_key = v_idem;
 
     if found then
-      if v_existing.created_by is distinct from v_caller_id
-        or v_existing.student_id is distinct from p_student_id
+      if v_existing.student_id is distinct from p_student_id
+        or v_existing.amount is distinct from round(p_amount, 2)
+        or v_existing.payment_mode is distinct from p_payment_mode
+        or v_existing.description is distinct from v_desc
+        or v_existing.reference_code is distinct from v_ref
       then
-        raise exception 'Idempotency key was already used for a different request'
+        raise exception 'Idempotency key was already used with a different transaction payload'
           using errcode = '23505';
       end if;
 
@@ -340,7 +405,7 @@ begin
     end if;
   end if;
 
-  -- Lock target wallet row
+  -- Consistent lock order: lock target wallet row BEFORE inserting/locking transactions
   select w.id into v_wallet_id
   from public.wallets w
   where w.student_id = p_student_id
@@ -356,33 +421,70 @@ begin
     true
   );
 
-  insert into public.wallet_transactions (
-    wallet_id,
-    student_id,
-    direction,
-    entry_type,
-    status,
-    amount,
-    payment_mode,
-    description,
-    reference_code,
-    idempotency_key,
-    created_by
-  )
-  values (
-    v_wallet_id,
-    p_student_id,
-    'credit',
-    'change_credit',
-    'pending',
-    round(p_amount, 2),
-    p_payment_mode,
-    v_desc,
-    v_ref,
-    v_idem,
-    v_caller_id
-  )
-  returning * into v_inserted;
+  begin
+    insert into public.wallet_transactions (
+      wallet_id,
+      student_id,
+      direction,
+      entry_type,
+      status,
+      amount,
+      payment_mode,
+      description,
+      reference_code,
+      idempotency_key,
+      created_by
+    )
+    values (
+      v_wallet_id,
+      p_student_id,
+      'credit',
+      'change_credit',
+      'pending',
+      round(p_amount, 2),
+      p_payment_mode,
+      v_desc,
+      v_ref,
+      v_idem,
+      v_caller_id
+    )
+    returning * into v_inserted;
+  exception
+    when unique_violation then
+      -- Concurrent duplicate submit with the same (created_by, idempotency_key):
+      -- fetch and verify matching creator & student before returning safely.
+      if v_idem is null then
+        raise;
+      end if;
+
+      select * into v_existing
+      from public.wallet_transactions t
+      where t.created_by = v_caller_id
+        and t.idempotency_key = v_idem;
+
+      if not found
+        or v_existing.student_id is distinct from p_student_id
+        or v_existing.amount is distinct from round(p_amount, 2)
+        or v_existing.payment_mode is distinct from p_payment_mode
+        or v_existing.description is distinct from v_desc
+        or v_existing.reference_code is distinct from v_ref
+      then
+        raise exception 'Idempotency key conflict: already used with a different transaction payload'
+          using errcode = '23505';
+      end if;
+
+      return query select
+        v_existing.id,
+        v_existing.wallet_id,
+        v_existing.student_id,
+        v_existing.amount,
+        v_existing.status,
+        v_existing.payment_mode,
+        v_existing.description,
+        v_existing.reference_code,
+        v_existing.created_at;
+      return;
+  end;
 
   return query select
     v_inserted.id,
@@ -397,7 +499,11 @@ begin
 end;
 $$;
 
--- 6. RPC: Approve & credit a pending change (staff / admin only, row-locked)
+-- 7. RPC: Approve & credit a pending change
+--    - Rejects NaN, Infinity, -Infinity.
+--    - Consistent lock ordering: public.wallets BEFORE public.wallet_transactions.
+--    - Separation of duties: staff CANNOT approve their own pending change.
+--      A different staff member or an admin must approve.
 create or replace function public.staff_approve_pending_change(
   p_transaction_id uuid,
   p_expected_amount numeric,
@@ -420,8 +526,9 @@ declare
   v_caller_id uuid := (select auth.uid());
   v_caller_role text;
   v_note text := nullif(trim(coalesce(p_note, '')), '');
-  v_tx public.wallet_transactions%rowtype;
+  v_wallet_id uuid;
   v_wallet public.wallets%rowtype;
+  v_tx public.wallet_transactions%rowtype;
 begin
   if v_caller_id is null then
     raise exception 'Authentication required' using errcode = '42501';
@@ -440,21 +547,41 @@ begin
     raise exception 'Transaction ID is required' using errcode = '22023';
   end if;
 
-  if p_expected_amount is null or p_expected_amount <= 0 or round(p_expected_amount, 2) <> p_expected_amount then
-    raise exception 'Verified amount must be a positive currency value' using errcode = '22023';
+  -- Explicitly reject NULL, NaN, Infinity, -Infinity, non-positive, and >2 decimals
+  if p_expected_amount is null
+    or p_expected_amount in ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
+    or p_expected_amount <= 0
+    or p_expected_amount > 50000
+    or round(p_expected_amount, 2) <> p_expected_amount
+  then
+    raise exception 'Verified amount must be a finite currency value between 0.01 and 50000.00'
+      using errcode = '22023';
   end if;
 
   if v_note is not null and char_length(v_note) > 500 then
     raise exception 'Approval note must be 500 characters or fewer' using errcode = '22023';
   end if;
 
-  -- Lock transaction row to eliminate duplicate/concurrent approvals
+  -- Lookup wallet_id (unlocked), then lock wallets FIRST, then wallet_transactions
+  select t.wallet_id into v_wallet_id
+  from public.wallet_transactions t
+  where t.id = p_transaction_id;
+
+  if v_wallet_id is null then
+    raise exception 'Transaction not found' using errcode = 'P0002';
+  end if;
+
+  select * into v_wallet
+  from public.wallets w
+  where w.id = v_wallet_id
+  for update;
+
   select * into v_tx
   from public.wallet_transactions t
   where t.id = p_transaction_id
   for update;
 
-  if not found then
+  if not found or v_tx.wallet_id <> v_wallet.id then
     raise exception 'Transaction not found' using errcode = 'P0002';
   end if;
 
@@ -473,7 +600,12 @@ begin
       using errcode = '22023';
   end if;
 
-  -- Require explicit verification of the exact amount before crediting
+  -- Separation of duties: the staff member who created a pending change cannot approve it
+  if v_caller_role = 'staff' and v_tx.created_by = v_caller_id then
+    raise exception 'You cannot approve a pending change you created. Another staff member or an administrator must approve it.'
+      using errcode = '42501';
+  end if;
+
   if round(p_expected_amount, 2) <> v_tx.amount then
     raise exception 'Verified amount (%) does not match pending transaction amount (%)',
       round(p_expected_amount, 2), v_tx.amount
@@ -508,7 +640,9 @@ begin
 end;
 $$;
 
--- 7. RPC: Reject/refund a pending transaction (staff/admin) or refund credited (admin only)
+-- 8. RPC: Reject a pending change_credit (staff/admin) or refund credited/other (admin only)
+--    - Consistent lock ordering: public.wallets BEFORE public.wallet_transactions.
+--    - Explicit remaining-balance check before refunding a credited credit.
 create or replace function public.staff_reject_pending_change(
   p_transaction_id uuid,
   p_reason text
@@ -530,8 +664,9 @@ declare
   v_caller_id uuid := (select auth.uid());
   v_caller_role text;
   v_reason text := trim(coalesce(p_reason, ''));
-  v_tx public.wallet_transactions%rowtype;
+  v_wallet_id uuid;
   v_wallet public.wallets%rowtype;
+  v_tx public.wallet_transactions%rowtype;
 begin
   if v_caller_id is null then
     raise exception 'Authentication required' using errcode = '42501';
@@ -555,13 +690,26 @@ begin
       using errcode = '22023';
   end if;
 
-  -- Lock transaction row to serialize concurrent approve/reject calls
+  -- Lookup wallet_id (unlocked), then lock wallets FIRST, then wallet_transactions
+  select t.wallet_id into v_wallet_id
+  from public.wallet_transactions t
+  where t.id = p_transaction_id;
+
+  if v_wallet_id is null then
+    raise exception 'Transaction not found' using errcode = 'P0002';
+  end if;
+
+  select * into v_wallet
+  from public.wallets w
+  where w.id = v_wallet_id
+  for update;
+
   select * into v_tx
   from public.wallet_transactions t
   where t.id = p_transaction_id
   for update;
 
-  if not found then
+  if not found or v_tx.wallet_id <> v_wallet.id then
     raise exception 'Transaction not found' using errcode = 'P0002';
   end if;
 
@@ -570,13 +718,29 @@ begin
       using errcode = '23505';
   end if;
 
-  if v_tx.status = 'credited' and v_caller_role <> 'admin' then
-    raise exception 'Only administrators can refund an already credited transaction'
-      using errcode = '42501';
+  if v_tx.status not in ('pending', 'credited') then
+    raise exception 'Transaction cannot be rejected or refunded from status %', v_tx.status
+      using errcode = '22023';
   end if;
 
-  if v_tx.status not in ('pending', 'credited') then
-    raise exception 'Transaction cannot be rejected/refunded from status %', v_tx.status
+  -- Strict boundary: staff may ONLY reject pending change_credit credit transactions.
+  -- Credited refunds and all other entry types are strictly admin-only.
+  if v_caller_role = 'staff' then
+    if v_tx.status <> 'pending' then
+      raise exception 'Only administrators can refund an already credited transaction'
+        using errcode = '42501';
+    end if;
+
+    if v_tx.entry_type <> 'change_credit' or v_tx.direction <> 'credit' then
+      raise exception 'Staff can only reject pending change credit transactions'
+        using errcode = '42501';
+    end if;
+  end if;
+
+  -- Check remaining wallet balance before refunding a credited credit
+  if v_tx.status = 'credited' and v_tx.direction = 'credit' and v_wallet.balance < v_tx.amount then
+    raise exception 'Cannot refund % because the student only has % remaining in their wallet',
+      v_tx.amount, v_wallet.balance
       using errcode = '22023';
   end if;
 
@@ -610,7 +774,9 @@ begin
 end;
 $$;
 
--- 8. RPC: List wallet transactions for staff console (staff / admin only)
+-- 9. RPC: Shared pending queue & transaction history for staff / admin
+--    - Staff receives MASKED student emails; admin receives FULL emails.
+--    - Exposes created_by_self boolean instead of raw staff UUIDs.
 create or replace function public.staff_list_wallet_transactions(
   p_status text default null,
   p_limit integer default 50
@@ -621,6 +787,7 @@ returns table (
   student_name text,
   student_email text,
   staff_name text,
+  created_by_self boolean,
   entry_type text,
   direction text,
   status text,
@@ -663,8 +830,12 @@ begin
     t.id as transaction_id,
     t.student_id,
     sp.full_name as student_name,
-    su.email::text as student_email,
+    case
+      when v_caller_role = 'admin' then su.email::text
+      else public.mask_email(su.email::text)
+    end as student_email,
     coalesce(cp.full_name, 'Canteen Staff') as staff_name,
+    (t.created_by = v_caller_id) as created_by_self,
     t.entry_type,
     t.direction,
     t.status,
@@ -691,7 +862,10 @@ begin
 end;
 $$;
 
--- 9. Explicit least-privilege EXECUTE grants
+-- 10. Explicit least-privilege EXECUTE grants
+revoke execute on function public.mask_email(text) from public, anon, authenticated;
+grant execute on function public.mask_email(text) to postgres, service_role;
+
 revoke execute on function public.enforce_wallet_transaction_integrity() from public, anon, authenticated;
 grant execute on function public.enforce_wallet_transaction_integrity() to postgres, service_role;
 

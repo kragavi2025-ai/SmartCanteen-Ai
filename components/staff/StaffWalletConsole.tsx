@@ -130,9 +130,15 @@ export function StaffWalletConsole({
   );
 
   async function refreshStudents(queryToUse: string) {
+    const trimmed = queryToUse.trim();
+    if (callerRole === "staff" && trimmed.length < 2) {
+      setStudents([]);
+      return;
+    }
+
     const supabase = createClient();
     const { data, error } = await supabase.rpc("staff_search_students", {
-      p_query: queryToUse,
+      p_query: trimmed,
     });
 
     if (error) {
@@ -163,6 +169,8 @@ export function StaffWalletConsole({
       !normalized.some((s) => s.student_id === selectedStudentId)
     ) {
       setSelectedStudentId(normalized[0].student_id);
+    } else if (normalized.length === 0) {
+      setSelectedStudentId("");
     }
   }
 
@@ -189,6 +197,7 @@ export function StaffWalletConsole({
           student_name: string;
           student_email: string;
           staff_name: string;
+          created_by_self: boolean;
           entry_type: StaffWalletTransactionItem["entry_type"];
           direction: StaffWalletTransactionItem["direction"];
           status: WalletTransactionStatus;
@@ -200,6 +209,7 @@ export function StaffWalletConsole({
           updated_at: string;
         }) => ({
           ...row,
+          created_by_self: Boolean(row.created_by_self),
           amount: toNumericAmount(row.amount),
         })
       );
@@ -214,10 +224,20 @@ export function StaffWalletConsole({
     event.preventDefault();
     if (isSearching || migrationPending) return;
 
+    const trimmed = searchQuery.trim();
+    if (callerRole === "staff" && trimmed.length < 2) {
+      setBanner({
+        kind: "error",
+        message:
+          "Please enter at least 2 characters of the student's name or email to search.",
+      });
+      return;
+    }
+
     setIsSearching(true);
     setBanner(null);
     try {
-      await refreshStudents(searchQuery);
+      await refreshStudents(trimmed);
     } catch (err) {
       setBanner({
         kind: "error",
@@ -240,6 +260,15 @@ export function StaffWalletConsole({
       setBanner({
         kind: "error",
         message: "Please search and select a student first.",
+      });
+      return;
+    }
+
+    if (!selectedStudent.wallet_id) {
+      setBanner({
+        kind: "error",
+        message:
+          "This student does not have an initialized wallet yet. Please contact an administrator.",
       });
       return;
     }
@@ -308,7 +337,10 @@ export function StaffWalletConsole({
 
       setBanner({
         kind: "success",
-        message: `Pending change of ${formatINR(parsedAmount)} recorded for ${selectedStudent.full_name}. Verify and approve it from the pending list below.`,
+        message:
+          callerRole === "staff"
+            ? `Pending change of ${formatINR(parsedAmount)} recorded for ${selectedStudent.full_name}. Another staff member or an administrator must verify and approve it.`
+            : `Pending change of ${formatINR(parsedAmount)} recorded for ${selectedStudent.full_name}. Verify and approve it from the pending list below.`,
       });
     } catch (err) {
       setBanner({
@@ -329,7 +361,8 @@ export function StaffWalletConsole({
   ) {
     setActiveActionTxId(tx.transaction_id);
     setActiveActionType(type);
-    setVerifyAmountInput(tx.amount.toFixed(2));
+    // Blind amount verification: keep blank so staff must manually enter received amount.
+    setVerifyAmountInput("");
     setActionNote("");
     setBanner(null);
   }
@@ -430,7 +463,7 @@ export function StaffWalletConsole({
       await Promise.all([refreshStudents(searchQuery), refreshTransactions()]);
       setBanner({
         kind: "success",
-        message: `${tx.status === "pending" ? "Rejected" : "Refunded"} transaction of ${formatINR(tx.amount)} for ${tx.student_name}.`,
+        message: `${tx.status === "pending" ? "Rejected" : "Refunded"} transaction for ${tx.student_name}.`,
       });
     } catch (err) {
       setBanner({
@@ -494,7 +527,9 @@ export function StaffWalletConsole({
               Find Student
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Search by full name or college email
+              {callerRole === "admin"
+                ? "Search by full name or email"
+                : "Enter at least 2 characters (emails masked for privacy)"}
             </p>
 
             <form onSubmit={handleSearchSubmit} className="mt-4 flex gap-2">
@@ -525,7 +560,9 @@ export function StaffWalletConsole({
               <div className="px-6 py-10 text-center text-xs text-slate-500">
                 {migrationPending
                   ? "Student directory loads once the RPC migration is applied."
-                  : "No matching student profiles found."}
+                  : callerRole === "staff" && searchQuery.trim().length < 2
+                    ? "Enter at least 2 characters and click Search to find a student."
+                    : "No matching student profiles found."}
               </div>
             ) : (
               students.map((student) => {
@@ -731,9 +768,27 @@ export function StaffWalletConsole({
               </div>
             </div>
 
+            {selectedStudent && !selectedStudent.wallet_id && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800"
+              >
+                <AlertCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <p>
+                  This student profile does not have a wallet row yet. Contact
+                  an administrator before recording change credits.
+                </p>
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={!selectedStudent || isCreating || migrationPending}
+              disabled={
+                !selectedStudent ||
+                !selectedStudent.wallet_id ||
+                isCreating ||
+                migrationPending
+              }
               className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-navy-900 px-5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-navy-800 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isCreating
@@ -826,13 +881,22 @@ export function StaffWalletConsole({
             {filteredTransactions.map((tx) => {
               const isActionOpen = activeActionTxId === tx.transaction_id;
               const isBusy = busyTxId === tx.transaction_id;
-              const canApprove =
+              const canApproveBase =
                 tx.status === "pending" &&
                 tx.entry_type === "change_credit" &&
                 tx.direction === "credit";
+              const blockedBySelfApproval =
+                canApproveBase && callerRole === "staff" && tx.created_by_self;
+              const canApprove = canApproveBase && !blockedBySelfApproval;
               const canReject =
-                tx.status === "pending" ||
-                (tx.status === "credited" && callerRole === "admin");
+                (tx.status === "pending" &&
+                  tx.entry_type === "change_credit" &&
+                  tx.direction === "credit") ||
+                (callerRole === "admin" &&
+                  (tx.status === "pending" || tx.status === "credited"));
+              // Independent blind verification: hide amount from approving staff until verified.
+              // Admin always sees the amount; creator still sees their own entry to spot typos.
+              const shouldMaskAmount = callerRole === "staff" && canApprove;
 
               return (
                 <li key={tx.transaction_id} className="px-5 py-4 sm:px-6">
@@ -866,10 +930,22 @@ export function StaffWalletConsole({
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2.5 md:justify-end">
-                      <span className="font-mono text-base font-semibold text-navy-900 tabular-nums">
-                        {tx.direction === "credit" ? "+" : "-"}
-                        {formatINR(tx.amount)}
-                      </span>
+                      {shouldMaskAmount ? (
+                        <span className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 whitespace-nowrap">
+                          Hidden until verified
+                        </span>
+                      ) : (
+                        <span className="font-mono text-base font-semibold text-navy-900 tabular-nums">
+                          {tx.direction === "credit" ? "+" : "-"}
+                          {formatINR(tx.amount)}
+                        </span>
+                      )}
+
+                      {blockedBySelfApproval && (
+                        <span className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600">
+                          Awaiting peer / admin approval
+                        </span>
+                      )}
 
                       {canApprove && (
                         <button
@@ -899,8 +975,8 @@ export function StaffWalletConsole({
                   {isActionOpen && activeActionType === "approve" && (
                     <div className="mt-4 rounded-xl border border-accent-100 bg-accent-50/50 p-4">
                       <p className="text-xs font-semibold text-navy-900">
-                        Confirm received amount before crediting{" "}
-                        {tx.student_name}
+                        Manually enter the exact received amount to approve{" "}
+                        {tx.student_name}&apos;s credit
                       </p>
                       <div className="mt-3 grid gap-3 sm:grid-cols-3">
                         <input
@@ -948,7 +1024,8 @@ export function StaffWalletConsole({
                       <p className="text-xs font-semibold text-red-800">
                         Reason required to{" "}
                         {tx.status === "pending" ? "reject" : "refund"} this{" "}
-                        {formatINR(tx.amount)} transaction
+                        {shouldMaskAmount ? "pending" : formatINR(tx.amount)}{" "}
+                        transaction
                       </p>
                       <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                         <input
