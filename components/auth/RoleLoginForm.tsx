@@ -104,6 +104,8 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
   const [authNoticeVisible, setAuthNoticeVisible] = useState(false);
 
   const isStudentAuth = role === "student";
+  const isStaffAuth = role === "staff";
+  const isAuthEnabled = isStudentAuth || isStaffAuth;
 
   function validate(nextEmail: string, nextPassword: string): FormErrors {
     const nextErrors: FormErrors = {};
@@ -135,8 +137,8 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
       return;
     }
 
-    // Staff and Admin authentication are intentionally not implemented yet.
-    if (!isStudentAuth) {
+    // Admin authentication is intentionally not implemented yet.
+    if (!isAuthEnabled) {
       setAuthNoticeVisible(true);
       return;
     }
@@ -166,7 +168,9 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
       if (profileError) {
         await supabase.auth.signOut();
         setAuthError(
-          "Your student profile could not be verified. Please contact the administrator."
+          isStaffAuth
+            ? "Your staff profile could not be verified. Please contact the administrator."
+            : "Your student profile could not be verified. Please contact the administrator."
         );
         return;
       }
@@ -179,7 +183,7 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
         return;
       }
 
-      if (profile.role !== "student") {
+      if (isStudentAuth && profile.role !== "student") {
         await supabase.auth.signOut();
         setAuthError(
           "This portal is restricted to Student accounts. Please sign in through the login page for your role."
@@ -187,9 +191,17 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
         return;
       }
 
+      if (isStaffAuth && profile.role !== "staff" && profile.role !== "admin") {
+        await supabase.auth.signOut();
+        setAuthError(
+          "This portal is restricted to Canteen Staff accounts. Please sign in through the login page for your role."
+        );
+        return;
+      }
+
       // Clear password from component state before navigating.
       setPassword("");
-      router.replace("/student/dashboard");
+      router.replace(isStaffAuth ? "/staff/wallet" : "/student/dashboard");
       router.refresh();
     } catch {
       setAuthError(
@@ -328,7 +340,7 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
         )}
       </div>
 
-      {!isStudentAuth && authNoticeVisible && (
+      {!isAuthEnabled && authNoticeVisible && (
         <div
           role="status"
           className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-700"
@@ -363,10 +375,11 @@ export function RoleLoginForm({ role }: { role: LoginRole }) {
         )}
       </button>
 
-      {isStudentAuth ? (
+      {isAuthEnabled ? (
         <p className="text-center text-xs leading-relaxed text-slate-500">
-          Secured with Supabase Auth. Only verified Student accounts may access
-          this portal.
+          {isStaffAuth
+            ? "Secured with Supabase Auth. Only verified Canteen Staff or Admin accounts may access this portal."
+            : "Secured with Supabase Auth. Only verified Student accounts may access this portal."}
         </p>
       ) : (
         <p className="text-center text-xs leading-relaxed text-slate-500">
